@@ -1,0 +1,6 @@
+{
+  "name": "Clasificador Top 6",
+  "description": "Aplicación web para extraer automáticamente equipos, jugadores y clasificaciones de torneos desde imágenes, Word, Excel, CSV, JSON y SQL aplicando la regla del Top 6.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
