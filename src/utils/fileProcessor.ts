@@ -101,28 +101,56 @@ function fileToBase64(file: File): Promise<{ base64: string; mimeType: string }>
 }
 
 /**
- * Escala la imagen a 2.5x en escala de grises y alto contraste para mejorar
- * el reconocimiento local de tablas deportivas con Tesseract.js.
+ * Prepara la imagen sobre fondo blanco opaco sin filtros agresivos de brillo/contraste
+ * (que rompen textos azules o finos de tablas web), escalando suavemente solo si es pequeña.
  */
-async function preprocessImageForOcr(file: File): Promise<Blob> {
-  const bitmap = await createImageBitmap(file);
-  const scale = bitmap.width < 1800 ? 3 : 1.5;
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.round(bitmap.width * scale);
-  canvas.height = Math.round(bitmap.height * scale);
+async function prepareCleanImageForOcr(
+  file: File,
+  useGentleGrayscale = false
+): Promise<Blob> {
+  try {
+    const bitmap = await createImageBitmap(file);
+    const scale = bitmap.width < 900 ? 2 : 1;
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(bitmap.width * scale);
+    canvas.height = Math.round(bitmap.height * scale);
 
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return file;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      bitmap.close();
+      return file;
+    }
 
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-  ctx.filter = 'grayscale(100%) contrast(170%) brightness(110%)';
-  ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-  bitmap.close();
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    if (useGentleGrayscale) {
+      ctx.filter = 'grayscale(100%) contrast(120%)';
+    }
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
 
-  return await new Promise<Blob>((resolve) => {
-    canvas.toBlob((blob) => resolve(blob || file), 'image/png');
-  });
+    return await new Promise<Blob>((resolve) => {
+      canvas.toBlob((blob) => resolve(blob || file), 'image/png');
+    });
+  } catch {
+    return file;
+  }
+}
+
+function scoreOcrCandidates(items: RawCandidate[]): number {
+  if (items.length === 0) return 0;
+  let score = items.length * 100;
+  for (const item of items) {
+    const words = item.name.trim().split(/\s+/).filter(Boolean);
+    const realWords = words.filter(
+      (w) => w.replace(/[^A-Za-zÁÉÍÓÚÑáéíóúñ]/g, '').length >= 3
+    ).length;
+    const singleLetters = words.filter((w) => w.length === 1).length;
+    score += realWords * 25 - singleLetters * 20;
+  }
+  return score;
 }
 
 interface ServerImageExtractionResponse {
@@ -240,14 +268,14 @@ export async function processTournamentFile(
       rawPreview = serverResult.rawText;
       candidates = serverResult.candidates;
     } else {
-      // 2. Respaldo local con preprocesamiento 2.5x + Tesseract.js
+      // 2. Respaldo local con imagen limpia + Tesseract.js
       onProgress?.({
         stage: 'ocr',
         label: 'Ejecutando OCR local (Tesseract.js)...',
         percent: 45,
       });
 
-      const enhancedBlob = await preprocessImageForOcr(file);
+      const cleanBlob = await prepareCleanImageForOcr(file, false);
       const worker = await createWorker('spa+eng', 1, {
         logger: (msg) => {
           if (msg.status === 'recognizing text' && typeof msg.progress === 'number') {
@@ -265,7 +293,7 @@ export async function processTournamentFile(
         await worker.setParameters({
           tessedit_pageseg_mode: PSM.SPARSE_TEXT,
         });
-        const firstPass = await worker.recognize(enhancedBlob, {}, { tsv: true });
+        const firstPass = await worker.recognize(cleanBlob, {}, { tsv: true });
         const tsvResult = extractFromTsvTable(firstPass.data.tsv || '');
         rawPreview = tsvResult.reconstructedText || firstPass.data.text.trim();
         candidates =
@@ -277,16 +305,34 @@ export async function processTournamentFile(
           await worker.setParameters({
             tessedit_pageseg_mode: PSM.AUTO,
           });
-          const secondPass = await worker.recognize(enhancedBlob, {}, { tsv: true });
+          const secondPass = await worker.recognize(cleanBlob, {}, { tsv: true });
           const secondTsv = extractFromTsvTable(secondPass.data.tsv || '');
           const secondText = secondTsv.reconstructedText || secondPass.data.text.trim();
           const secondCandidates =
             secondTsv.candidates.length > 0
               ? secondTsv.candidates
               : extractFromPlainText(secondPass.data.text.trim());
-          if (secondCandidates.length > candidates.length) {
+          if (scoreOcrCandidates(secondCandidates) > scoreOcrCandidates(candidates)) {
             rawPreview = secondText;
             candidates = secondCandidates;
+          }
+        }
+
+        if (candidates.length < 2) {
+          const gentleBlob = await prepareCleanImageForOcr(file, true);
+          await worker.setParameters({
+            tessedit_pageseg_mode: PSM.SPARSE_TEXT,
+          });
+          const thirdPass = await worker.recognize(gentleBlob, {}, { tsv: true });
+          const thirdTsv = extractFromTsvTable(thirdPass.data.tsv || '');
+          const thirdText = thirdTsv.reconstructedText || thirdPass.data.text.trim();
+          const thirdCandidates =
+            thirdTsv.candidates.length > 0
+              ? thirdTsv.candidates
+              : extractFromPlainText(thirdPass.data.text.trim());
+          if (scoreOcrCandidates(thirdCandidates) > scoreOcrCandidates(candidates)) {
+            rawPreview = thirdText;
+            candidates = thirdCandidates;
           }
         }
       } finally {
